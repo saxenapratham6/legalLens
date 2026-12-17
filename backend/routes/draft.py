@@ -25,7 +25,7 @@ class DraftResponse(BaseModel):
 
 
 @router.post("/draft", response_model=DraftResponse)
-async def generate_draft(request: DraftRequest):
+def generate_draft(request: DraftRequest):
     """Generate a revised clause based on user instructions."""
     try:
         result = draft_run({

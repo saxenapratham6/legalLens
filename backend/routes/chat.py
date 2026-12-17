@@ -28,7 +28,7 @@ class ChatResponse(BaseModel):
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
     """Send a question about the analyzed document."""
     try:
         session = _sessions.get(request.session_id, {

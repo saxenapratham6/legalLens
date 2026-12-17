@@ -1,41 +1,43 @@
 """
-Agentic RAG — in-memory keyword store for clause precedent retrieval.
-Used by the Risk Scanner when confidence < 0.8 on a RED/AMBER flag.
+Agentic RAG: keyword store for clause precedent retrieval.
+The Risk Scanner decides when to call it (when it is unsure about a RED or AMBER flag).
 
-For hackathon simplicity, we use keyword matching instead of vector embeddings.
+The store lives in a ContextVar, so two people analyzing documents at the same time
+each search their own document, even though the agents run in worker threads.
 """
 
-_store: "SimpleStore | None" = None
+from __future__ import annotations
+
+import re
+from contextvars import ContextVar
+
+_store: ContextVar["SimpleStore | None"] = ContextVar("precedent_store", default=None)
 
 
 def init_vectorstore(chunks: list[str]) -> None:
-    """Build the in-memory store from document chunks. Called once at ingestion."""
-    global _store
-    _store = SimpleStore(chunks)
+    """Build the store for the current request from its document chunks."""
+    _store.set(SimpleStore(chunks))
 
 
 def retrieve_precedent(category: str, doc_type: str, k: int = 3) -> list[str]:
-    """
-    Retrieve similar clause examples. Called by the Risk Scanner agent.
-    The agent decides WHEN to call this (agentic RAG).
-    """
-    if _store is None:
+    store = _store.get()
+    if store is None:
         return [f"No precedent store initialized. Category: {category}, Doc type: {doc_type}"]
-
-    return _store.search(f"{category} clause {doc_type}", k)
+    return store.search(f"{category} clause {doc_type}", k)
 
 
 class SimpleStore:
-    """Lightweight keyword-based retrieval store."""
+    """Lightweight keyword retrieval: counts how many query words each chunk contains."""
 
     def __init__(self, texts: list[str]):
         self.texts = texts
 
     def search(self, query: str, k: int = 3) -> list[str]:
-        keywords = query.lower().split()
+        keywords = {w for w in re.findall(r"[a-z]+", query.lower().replace("_", " ")) if len(w) > 2}
         scored = []
         for text in self.texts:
-            score = sum(1 for kw in keywords if kw in text.lower())
+            lower = text.lower()
+            score = sum(1 for kw in keywords if kw in lower)
             if score > 0:
                 scored.append((score, text))
         scored.sort(key=lambda x: x[0], reverse=True)

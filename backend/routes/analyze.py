@@ -2,7 +2,10 @@
 /api/analyze — Upload document text → run full analysis pipeline → return report.
 """
 
+import asyncio
 import logging
+import re
+import time
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -33,57 +36,54 @@ class AnalyzeResponse(BaseModel):
     simplified: list[dict]
     comparisons: list[dict]
     report: dict
+    timings_ms: dict = {}
 
 
 @router.post("/analyze", response_model=AnalyzeResponse)
 async def analyze_document(request: AnalyzeRequest):
     """
     Run the full LexSimple analysis pipeline on a document.
-    Pipeline: Chunk → Classify → [Simplify | Risk Scan | Extract] → Compare → Report
+    Pipeline: Chunk -> Classify -> [Simplify | Risk Scan | Extract] in parallel -> Compare -> Report
     """
+    text = request.text
+    readable = len(re.findall(r"[a-zA-Z0-9\s]", text))
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Document is empty")
+    if readable / len(text) < 0.5:
+        raise HTTPException(
+            status_code=400,
+            detail="Document appears to contain corrupted or binary data. Please upload a valid text-based document (PDF, DOCX, or TXT).",
+        )
+
+    timings: dict[str, int] = {}
+
+    async def step(name: str, fn, state: dict) -> dict:
+        t0 = time.perf_counter()
+        # to_thread copies this request's context, so each agent sees this document's precedent store
+        out = await asyncio.to_thread(fn, dict(state))
+        timings[name] = round((time.perf_counter() - t0) * 1000)
+        logger.info("%s finished in %d ms", name, timings[name])
+        return out
+
     try:
-        # Validate input text is readable (not binary data)
-        import re
-        readable_chars = len(re.findall(r'[a-zA-Z0-9\s]', request.text))
-        total_chars = len(request.text)
-        
-        if total_chars == 0:
-            raise HTTPException(status_code=400, detail="Document is empty")
-        
-        if total_chars > 0 and readable_chars / total_chars < 0.5:
-            raise HTTPException(
-                status_code=400, 
-                detail="Document appears to contain corrupted or binary data. Please upload a valid text-based document (PDF, DOCX, or TXT)."
-            )
-        
-        # Step 1: Chunk the document
-        chunks = chunk_text(request.text)
-        chunk_texts = [c["text"] for c in chunks]
-        init_vectorstore(chunk_texts)
+        started = time.perf_counter()
+        chunks = chunk_text(text)
+        init_vectorstore([c["text"] for c in chunks])
+        state: dict = {"raw_text": text, "chunks": chunks}
 
-        state: dict = {"raw_text": request.text, "chunks": chunks}
+        state.update(await step("classify", classify, state))
 
-        # Step 2: Classify
-        logger.info("Running classifier...")
-        state.update(classify(state))
+        # These three only need the classified document, so they run at the same time.
+        for out in await asyncio.gather(
+            step("simplify", simplify, state),
+            step("risk_scan", risk_scan, state),
+            step("extract", extract, state),
+        ):
+            state.update(out)
 
-        # Step 3: Parallel analysis (sequential for simplicity)
-        logger.info("Running simplifier...")
-        state.update(simplify(state))
-
-        logger.info("Running risk scanner...")
-        state.update(risk_scan(state))
-
-        logger.info("Running extractor...")
-        state.update(extract(state))
-
-        # Step 4: Compare (needs risk_flags + facts)
-        logger.info("Running comparator...")
-        state.update(compare(state))
-
-        # Step 5: Build report
-        logger.info("Running report builder...")
-        state.update(build_report(state))
+        state.update(await step("compare", compare, state))
+        state.update(await step("report", build_report, state))
+        timings["total"] = round((time.perf_counter() - started) * 1000)
 
         return AnalyzeResponse(
             doc_type=state.get("doc_type", "unknown"),
@@ -95,8 +95,10 @@ async def analyze_document(request: AnalyzeRequest):
             simplified=state.get("simplified", []),
             comparisons=state.get("comparisons", []),
             report=state.get("report", {}),
+            timings_ms=timings,
         )
-
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Analysis pipeline failed")
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")

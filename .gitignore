@@ -28,3 +28,4 @@ nohup.out
 LexSimple_PRD_v2_Hackathon.txt
 .vercel
 .env*.local
+.pytest_cache/
